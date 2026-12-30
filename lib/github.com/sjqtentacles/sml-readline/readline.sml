@@ -46,9 +46,11 @@ struct
   val noCompleter : completer = fn _ => {replacement = "", candidates = []}
 
   (* Reverse-incremental-search state: the query typed so far, the line/cursor
-     to restore on abort, and the history index of the current match (~1 if no
-     match yet). *)
-  type search = {query:string, saved:string, savedPos:int, idx:int}
+     to restore on abort, the history index of the current match (~1 if no
+     match yet), and the earlier search steps for Backspace to return to, most
+     recent first. *)
+  type search = {query:string, saved:string, savedPos:int, idx:int,
+                 back:{query:string, idx:int, buf:string, pos:int} list}
 
   type state = {
     prompt : string,
@@ -121,6 +123,12 @@ struct
       fun skipWord i = if i > 0 andalso not (isWs (i-1)) then skipWord (i-1) else i
     in skipWord (skipWs pos) end
 
+  (* Start of the run of non-space characters ending at `pos` (`pos` itself
+     after a space): the word that Tab completes. *)
+  fun completionStart (s, pos) =
+    if pos > 0 andalso not (Char.isSpace (String.sub (s, pos-1)))
+    then completionStart (s, pos-1) else pos
+
   (* End of the word at or after `pos` (whitespace-delimited). *)
   fun nextWordEnd (s, pos) =
     let
@@ -185,13 +193,14 @@ struct
             then (setBuf s (takeS (buf, pos) ^ dropS (buf, pos+1), pos), Redraw)
             else (s, Bell)
         | CtrlR =>
-            (setSearch s (SOME {query = "", saved = buf, savedPos = pos, idx = ~1}),
+            (setSearch s (SOME {query = "", saved = buf, savedPos = pos, idx = ~1,
+                                back = []}),
              Redraw)
         | Tab =>
             let val {replacement, candidates} = (#comp s) (buf, pos) in
               if null candidates then (s, Bell)
               else
-                let val start = prevWordStart (buf, pos) in
+                let val start = completionStart (buf, pos) in
                   (setBuf s (takeS (buf, start) ^ replacement ^ dropS (buf, pos),
                              start + String.size replacement), Redraw)
                 end
@@ -251,47 +260,40 @@ struct
     in loop startIdx end
 
   fun stepSearch (s:state) (se:search) key =
-    let val hist = #hist s in
+    let
+      val hist = #hist s
+      (* the search state after a new step, remembering the present one *)
+      fun advance (q, i) : search =
+        {query = q, saved = #saved se, savedPos = #savedPos se, idx = i,
+         back = {query = #query se, idx = #idx se, buf = #buf s, pos = #pos s}
+                :: #back se}
+      fun match (q, i) =
+        let val line = List.nth (hist, i) in
+          (setSearchBuf s (line, String.size line, SOME (advance (q, i))), Redraw)
+        end
+    in
       case key of
           Char c =>
-            let val q = #query se ^ String.str c in
-              case findFrom hist q (List.length hist - 1) of
-                  SOME i =>
-                    let val line = List.nth (hist, i) in
-                      (setSearchBuf s (line, String.size line,
-                         SOME {query = q, saved = #saved se,
-                               savedPos = #savedPos se, idx = i}), Redraw)
-                    end
-                | NONE =>
-                    (setSearch s (SOME {query = q, saved = #saved se,
-                                        savedPos = #savedPos se, idx = #idx se}),
-                     Bell)
+            (* the current match is kept if it also contains the longer query *)
+            let
+              val q = #query se ^ String.str c
+              val start = if #idx se >= 0 then #idx se else List.length hist - 1
+            in
+              case findFrom hist q start of
+                  SOME i => match (q, i)
+                | NONE => (setSearch s (SOME (advance (q, #idx se))), Bell)
             end
         | Backspace =>
-            let val q = if String.size (#query se) > 0
-                        then takeS (#query se, String.size (#query se) - 1)
-                        else ""
-            in
-              case findFrom hist q (List.length hist - 1) of
-                  SOME i =>
-                    let val line = List.nth (hist, i) in
-                      (setSearchBuf s (line, String.size line,
-                         SOME {query = q, saved = #saved se,
-                               savedPos = #savedPos se, idx = i}), Redraw)
-                    end
-                | NONE =>
-                    (setSearch s (SOME {query = q, saved = #saved se,
-                                        savedPos = #savedPos se, idx = ~1}),
-                     Redraw)
-            end
+            (case #back se of
+                 [] => (s, Bell)
+               | {query, idx, buf, pos} :: back =>
+                   (setSearchBuf s (buf, pos,
+                      SOME {query = query, saved = #saved se,
+                            savedPos = #savedPos se, idx = idx, back = back}),
+                    Redraw))
         | CtrlR =>
             (case findFrom hist (#query se) (#idx se - 1) of
-                 SOME i =>
-                   let val line = List.nth (hist, i) in
-                     (setSearchBuf s (line, String.size line,
-                        SOME {query = #query se, saved = #saved se,
-                              savedPos = #savedPos se, idx = i}), Redraw)
-                   end
+                 SOME i => match (#query se, i)
                | NONE => (s, Bell))
         | Enter => (submitState s (#buf s), Submit (#buf s))
         | CtrlC =>
@@ -299,8 +301,17 @@ struct
             (setSearch (setBuf s (#saved se, #savedPos se)) NONE, Redraw)
         | _ =>
             (* any other key terminates the search (keeping the match) and is
-               then executed in normal mode *)
-            stepNormal (setSearch s NONE) key
+               then executed in normal mode. Up/Down go on from the matched
+               entry, and the line being edited before is still the draft. *)
+            let
+              val s' = setSearch s NONE
+              val draft = case #navIdx s of NONE => #saved se | SOME _ => #saved s
+            in
+              stepNormal
+                (if #idx se >= 0
+                 then navTo s' (#buf s, #pos s, SOME (#idx se), draft)
+                 else s') key
+            end
     end
 
   fun step (s:state) key =
@@ -321,7 +332,8 @@ struct
 
   (* ---- ANSI / escape decoder ----------------------------------------- *)
 
-  (* Map a single byte (not ESC) to a key, if recognised. *)
+  (* Map a single byte (not ESC) to a key, if recognised. Bytes >= 128 are
+     text (UTF-8 or an 8-bit charset) and pass through unchanged. *)
   fun single c =
     case Char.ord c of
         127 => SOME Backspace
@@ -339,7 +351,7 @@ struct
       | 3   => SOME CtrlC
       | 4   => SOME CtrlD
       | 18  => SOME CtrlR
-      | k   => if k >= 32 andalso k < 127 then SOME (Char c) else NONE
+      | k   => if k >= 32 then SOME (Char c) else NONE
 
   fun decode input =
     let
@@ -359,48 +371,83 @@ struct
         if i + 1 >= n then (List.rev acc, leftoverFrom i)
         else
           let val c1 = sub (i+1) in
-            if c1 = #"[" orelse c1 = #"O" then decodeCsi i (i+2) acc
+            if c1 = #"[" orelse c1 = #"O" then decodeSeq i (c1 = #"[") acc
+            else if c1 = Char.chr 27 then
+              (* Alt-arrow on rxvt and PuTTY is ESC before a whole sequence;
+                 there is no key for that, so the first ESC is dropped.
+                 Otherwise the pair is Esc typed twice, which must not turn
+                 the next key into an Alt key. *)
+              if i + 2 >= n then (List.rev acc, leftoverFrom i)
+              else if sub (i+2) = #"[" orelse sub (i+2) = #"O" then go (i+1) acc
+              else go (i+2) (Alt c1 :: acc)
+            else if Char.ord c1 >= 128
+            (* before non-ASCII text only the ESC is dropped, so that UTF-8 is
+               not split *)
+            then go (i+1) acc
             else go (i+2) (Alt c1 :: acc)
           end
 
-      and decodeCsi i j acc =
-        if j >= n then (List.rev acc, leftoverFrom i)
-        else
-          (case sub j of
-               #"A" => go (j+1) (Up :: acc)
-             | #"B" => go (j+1) (Down :: acc)
-             | #"C" => go (j+1) (Right :: acc)
-             | #"D" => go (j+1) (Left :: acc)
-             | #"H" => go (j+1) (Home :: acc)
-             | #"F" => go (j+1) (End :: acc)
-             | c => if Char.isDigit c then decodeTilde i j acc
-                    else go (j+1) acc)
-
-      and decodeTilde i j acc =
+      (* A control sequence starting at i (ECMA-48 5.4): `ESC [`, parameter
+         bytes 0x30-0x3F, intermediate bytes 0x20-0x2F, one final byte
+         0x40-0x7E. `ESC O` takes one final byte; some terminals put parameters
+         before it. The whole sequence is consumed even if it means nothing
+         here. A byte that cannot occur in a sequence cuts it short and is
+         decoded on its own. *)
+      and decodeSeq i csi acc =
         let
-          fun scan k =
-            if k >= n then NONE
-            else if Char.isDigit (sub k) then scan (k+1)
-            else SOME k
+          fun between (lo, hi) k =
+            let val b = Char.ord (sub k) in lo <= b andalso b <= hi end
+          fun skip range k =
+            if k < n andalso between range k then skip range (k+1) else k
+          val j = i + 2
+          val p = skip (0x30, 0x3F) j
+          val params = midS (input, j, p)
+          val k = if csi then skip (0x20, 0x3F) p else p
         in
-          case scan j of
-              NONE => (List.rev acc, leftoverFrom i)   (* still incomplete *)
-            | SOME k =>
-                if sub k = #"~" then
-                  let
-                    val num = midS (input, j, k)
-                    val key = case num of
-                                  "1" => SOME Home
-                                | "7" => SOME Home
-                                | "4" => SOME End
-                                | "8" => SOME End
-                                | "3" => SOME Delete
-                                | _   => NONE
-                  in case key of
-                         SOME kk => go (k+1) (kk :: acc)
-                       | NONE    => go (k+1) acc
-                  end
-                else go (k+1) acc
+          if csi andalso p > j andalso k > p andalso sub p = #"$"
+             andalso List.all Char.isDigit (String.explode params)
+          then go (p+1) acc         (* rxvt's Shift-Home etc. end in `$` *)
+          else if k >= n then (List.rev acc, leftoverFrom i)
+          else if csi andalso k = j andalso sub k = #"[" then
+            (* the Linux console sends F1-F5 as `ESC [ [` and a letter *)
+            if k + 1 >= n then (List.rev acc, leftoverFrom i)
+            else go (if between (0x20, 0x7E) (k+1) then k+2 else k+1) acc
+          else if not (between (0x20, 0x7E) k) then go k acc
+          else
+            case (if k = p then seqKey (params, sub k) else NONE) of
+                SOME key => go (k+1) (key :: acc)
+              | NONE     => go (k+1) acc
+        end
+
+      (* The key for a sequence's parameters and final byte. A second parameter
+         holds the modifiers (`ESC [ 1 ; 5 C` is Ctrl-Right); `key` cannot
+         express those, so they are ignored. *)
+      and seqKey (params, final) =
+        let
+          val fields = String.fields (fn c => c = #";") params
+          val code = List.hd fields
+          val plain = List.length fields <= 2
+                      andalso List.all (List.all Char.isDigit o String.explode) fields
+        in
+          if not plain then NONE
+          else if final = #"~" then
+            (case code of
+                 "1" => SOME Home
+               | "7" => SOME Home
+               | "4" => SOME End
+               | "8" => SOME End
+               | "3" => SOME Delete
+               | _   => NONE)
+          else if code <> "" andalso code <> "1" then NONE
+          else
+            (case final of
+                 #"A" => SOME Up
+               | #"B" => SOME Down
+               | #"C" => SOME Right
+               | #"D" => SOME Left
+               | #"H" => SOME Home
+               | #"F" => SOME End
+               | _    => NONE)
         end
     in
       go 0 []

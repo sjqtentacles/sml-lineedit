@@ -26,7 +26,9 @@ sig
      order. *)
   val run : Readline.state -> Readline.key list -> Readline.state * Readline.action list
 
-  (* Feed raw input bytes, decoding ANSI escape sequences via `Readline.decode`.
+  (* Feed raw input bytes, decoding ANSI escape sequences. Ctrl/Alt+Left/Right
+     move by word; a sequence with no known meaning is consumed whole and
+     ignored. Bytes 128-255 are inserted as they are, like `feedString` does.
      Bytes forming an *incomplete* trailing escape sequence are buffered and
      returned as `pending` so the caller can prepend them to the next chunk. *)
   val feedBytes : Readline.state -> string
@@ -44,8 +46,8 @@ sig
   val isEof    : Readline.action -> bool
 
   (* Drive a batch of keys until the editor submits a line (Enter), returning the
-     submitted line (NONE if the batch ends without a Submit, e.g. on Cancel/Eof
-     or simply running out of keys) together with the resulting state. Keys after
-     the first Submit are ignored. *)
+     submitted line together with the resulting state. The result is NONE if a
+     Cancel or Eof comes first, or if the keys run out. Keys after the first
+     Submit, Cancel or Eof are ignored. *)
   val runUntilSubmit : Readline.state -> Readline.key list -> string option * Readline.state
 end

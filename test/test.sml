@@ -79,6 +79,48 @@ fun run () = let
   val () = checkString "incomplete escape buffered" (String.str esc ^ "[", pend2)
   val () = checkString "buffer has only x" ("x", Readline.buffer sP)
 
+  (* ---- feedBytes consumes whole sequences ---- *)
+  val () = section "feedBytes whole sequences"
+  fun fed s = Readline.buffer (#state (L.feedBytes st0 s))
+  fun pend s = #pending (L.feedBytes st0 s)
+  fun buf name s expected = checkString name (expected, fed s)
+  val () = buf "Ctrl+Right leaves no text" "\027[1;5C" ""
+  val () = buf "cursor position report" "\027[12;40R" ""
+  val () = buf "ESC ESC [ A" "\027\027[A" ""
+  val () = buf "private parameter bytes" "\027[?25hz" "z"
+  val () = buf "intermediate byte" "\027[2 qz" "z"
+  val () = buf "modified Delete" "ab\027[3;5~z" "abz"
+  val () = buf "bracketed paste markers" "\027[200~hi\027[201~" "hi"
+  val () = buf "Ctrl+Left moves a word" "ab cd\027[1;5DX" "ab Xcd"
+  val () = buf "Alt+Left moves a word" "ab cd\027[1;3DX" "ab Xcd"
+  val () = buf "Ctrl+Right moves a word" "ab cd\001\027[1;5CX" "abX cd"
+  val () = buf "Alt+Right moves a word" "ab cd\001\027[1;3CX" "abX cd"
+  val () = buf "plain Left" "ab\027[DX" "aXb"
+  val () = buf "ESC ESC [ D is Left" "ab\027\027[DX" "aXb"
+  val () = buf "Home and End by number" "ab\027[1~X\027[4~Y" "XabY"
+  val () = buf "SS3 Home" "ab\027OHX" "Xab"
+  val () = buf "unknown SS3" "ab\027OPX" "abX"
+  val () = buf "Delete" "ab\027[D\027[3~" "a"
+  val () = buf "Alt+b" "ab cd\027bX" "ab Xcd"
+  val () = buf "ESC inside a sequence restarts" "ab\027[1;\027[DX" "aXb"
+  val () = checkString "Ctrl+Right split at every point" ("",
+             String.concat
+               (List.tabulate (6, fn i =>
+                  let
+                    val s = "\027[1;5C"
+                    val {state, pending, ...} = L.feedBytes st0 (String.substring (s, 0, i))
+                    val r = L.feedBytes state (pending ^ String.extract (s, i, NONE))
+                  in Readline.buffer (#state r) ^ #pending r end)))
+  val () = checkString "pending parameters" ("\027[1;5", pend "ab\027[1;5")
+  val () = checkString "pending ESC ESC" ("\027\027", pend "ab\027\027")
+  val () = checkString "pending ESC O" ("\027O", pend "ab\027O")
+
+  val () = section "feedBytes bytes above 127"
+  val () = buf "UTF-8 passes through" "caf\195\169" "caf\195\169"
+  val () = checkString "same as feedString"
+             (Readline.buffer (#1 (L.feedString st0 "\128\255")), fed "\128\255")
+  val () = buf "ESC then a UTF-8 character" "\027\195\169" "\195\169"
+
   (* ---- preview ---- *)
   val () = section "preview"
   val (sPv, _) = L.feedString st0 "hi"
@@ -109,5 +151,16 @@ fun run () = let
   val (line2, _) = L.runUntilSubmit st0 [Char #"a", Char #"b"]
   val () = checkBool "no submit yields NONE"
              (true, case line2 of NONE => true | _ => false)
+
+  val () = section "runUntilSubmit stops at Cancel and Eof"
+  fun driven ks =
+    let val (r, s) = L.runUntilSubmit st0 ks
+    in (case r of SOME s => "SOME " ^ s | NONE => "NONE") ^ "/" ^ Readline.buffer s end
+  val () = checkString "Eof" ("NONE/", driven [CtrlD, Char #"x", Enter])
+  val () = checkString "Cancel" ("NONE/", driven [Char #"a", CtrlC, Char #"b", Enter])
+  val () = checkString "Ctrl-D on a non-empty line is not Eof"
+             ("SOME ab/", driven [Char #"a", CtrlD, Char #"b", Enter])
+  val () = checkString "Ctrl-C in a search only ends the search"
+             ("SOME a/", driven [CtrlR, CtrlC, Char #"a", Enter])
 
 in Harness.run () end end

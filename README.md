@@ -74,13 +74,13 @@ val (line, st') =
 - Editing semantics (cursor movement, history, kill/yank, reverse-search, etc.)
   are defined by the `Readline.state`/`Readline.key`/`Readline.action` model in
   `sml-readline`; this module is the batch/stream driver over that model.
-- `feedBytes` decodes ANSI escape sequences via `Readline.decode`; bytes forming
-  an *incomplete* trailing escape are returned as `pending` for the caller to
-  carry forward. Input is byte/char oriented and does not interpret multi-byte
-  (UTF-8) encodings.
-- `runUntilSubmit` stops at the first `Submit`; keys after it are ignored. It
-  returns `NONE` if the batch ends without a submit (e.g. on Cancel/Eof or
-  simply running out of keys).
+- `feedBytes` decodes ANSI escape sequences; bytes forming an *incomplete*
+  trailing escape are returned as `pending` for the caller to carry forward.
+  Ctrl/Alt+Left/Right move by word, and unknown sequences are consumed whole and
+  ignored. Input is byte/char oriented: bytes 128-255 are inserted unchanged, but
+  multi-byte (UTF-8) encodings are not interpreted.
+- `runUntilSubmit` stops at the first `Submit`, `Cancel` or `Eof`; keys after it
+  are ignored. It returns `NONE` on `Cancel` and `Eof`, and when the keys run out.
 
 ## Installing with smlpkg
 
